@@ -115,7 +115,7 @@ class DrawWindow:
                                 alt_releases=False)
         self.worker.start()
         # An Alt already held at startup must not open the layer by itself.
-        self.alt_held = bool(U.GetAsyncKeyState(0x12) & 0x8000)
+        self.alt_held = self.worker.alt_down()
         self.alt_blocked = self.alt_held
         root.after(16, self.tick)
 
@@ -168,7 +168,7 @@ class DrawWindow:
         if not self.ready or self.safe_preview:
             return
         now = time.monotonic() if now is None else now
-        down = bool(U.GetAsyncKeyState(0x12) & 0x8000)
+        down = self.worker.alt_down()
         if down and not self.alt_held:
             self.alt_held = True
             self.alt_since = now
@@ -342,7 +342,7 @@ class DrawWindow:
             self.clear_ink()
             self.state = 'capturing'
             self.expect = 'cancel'
-            if not (U.GetAsyncKeyState(0x12) & 0x8000):
+            if not self.worker.alt_down():
                 # A very short Alt tap can end before the hooks finished.
                 self.worker.request('release')
         elif kind == 'frame':

@@ -158,6 +158,7 @@ class FakeView:
         self.trigger_enabled = trigger_enabled
         self.auto_pending = False
         self.continuous = False
+        self.prearmed = False
         self.state = 'idle'
         self.log.append(('create', name, trigger_enabled))
 
@@ -169,6 +170,10 @@ class FakeView:
     def preview_region(self):
         self.log.append(('preview', self.name))
         return True
+
+    def prearm(self, defer_focus=False):
+        self.prearmed = True
+        self.prearm_deferred_focus = defer_focus
 
     def exit_continuous(self, message='已退出连写'):
         self.continuous = False
@@ -183,6 +188,22 @@ class FakeView:
 
     def clear_annotation(self):
         self.log.append(('clear', self.name))
+
+
+class FakeAltWorker:
+    def __init__(self, deferred=False):
+        self.alt_deferred = deferred
+        self.alt_vk = 0x12
+
+    def alt_down(self):
+        return self.alt_deferred
+
+    def inherit_deferred_alt(self, other):
+        if other is None or not other.alt_deferred:
+            return False
+        self.alt_deferred = True
+        self.alt_vk = other.alt_vk
+        return True
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Tk host windows')
@@ -339,6 +360,18 @@ class HostTests(unittest.TestCase):
         self.assertEqual(
             len([item for item in self.log if item[0] == 'create']), 1)
 
+    def test_typing_prearms_on_alt_down_before_the_hold_gate(self):
+        with patch.object(tray_app.U, 'GetAsyncKeyState',
+                          side_effect=lambda vk:
+                          0x8000 if vk == 0x12 else 0), \
+             patch.object(tray_app, 'foreground_kind',
+                          return_value='typing'), \
+             patch.object(tray_app.U, 'GetForegroundWindow', return_value=500):
+            self.assertFalse(self.host.auto_press(10.0))
+        self.assertTrue(self.host.view.prearmed)
+        self.assertFalse(self.host.view.prearm_deferred_focus)
+        self.assertFalse(self.host.view.auto_pending)
+
     def test_auto_press_switches_when_the_foreground_changes(self):
         self._press(10.0, 'typing')
         self._release(15.0)
@@ -346,6 +379,27 @@ class HostTests(unittest.TestCase):
         self.assertIn(('close', 'typing'), self.log)
         self.assertEqual(self.host.view.kind, 'note')
         self.assertTrue(self.host.view.auto_pending)
+
+    def test_switching_views_keeps_the_hook_owned_alt(self):
+        self.host.open_view('note', trigger_enabled=False)
+        self.host.view.worker = FakeAltWorker(deferred=True)
+        created = []
+
+        def typing_view(win, trigger_enabled=True):
+            view = FakeView('typing', win, self.log, trigger_enabled)
+            view.worker = FakeAltWorker()
+            created.append(view)
+            return view
+
+        self.host.views['typing'] = typing_view
+        with patch.object(tray_app.U, 'GetAsyncKeyState', return_value=0), \
+             patch.object(tray_app, 'foreground_kind', return_value='typing'):
+            self.assertFalse(self.host.auto_press(10.0))
+            self.assertTrue(self.host.auto_press(10.3))
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].worker.alt_deferred)
+        self.assertTrue(created[0].alt_held)
+        self.assertTrue(created[0].auto_pending)
 
     def test_auto_press_without_a_caret_does_nothing(self):
         self.assertFalse(any(self._press(10.0, None)))
@@ -391,11 +445,27 @@ class HostTests(unittest.TestCase):
         return results
 
     def test_double_tap_enters_continuous_in_the_matching_view(self):
-        self.assertEqual(self._tap_twice(10.0), [False, False, False, True])
+        self.assertEqual(self._tap_twice(10.0), [False, False, True, False])
         self.assertIn(('continuous', 'typing'), self.log)
         self.assertTrue(self.host.view.continuous)
         self.assertEqual(self.host.view.kind, 'typing')
         self.assertFalse(self.host.view.trigger_enabled)
+
+    def test_double_tap_enters_continuous_from_hidden_prearm(self):
+        self.host.view.state = 'capturing'
+        self.host.view.prearmed = True
+        self.host.view.visible = False
+        self.assertEqual(self._tap_twice(10.0), [False, False, True, False])
+        self.assertTrue(self.host.view.continuous)
+
+    def test_double_tap_reuses_the_first_press_classification(self):
+        self.host.down_fg = 500
+        self.host.down_kind = 'typing'
+        with patch.object(tray_app.U, 'GetForegroundWindow', return_value=500), \
+             patch.object(tray_app, 'foreground_kind', return_value=None) as kind:
+            self.assertTrue(self.host.auto_continuous())
+        kind.assert_not_called()
+        self.assertTrue(self.host.view.continuous)
 
     def test_double_tap_exits_continuous_from_the_host(self):
         self._tap_twice(10.0)

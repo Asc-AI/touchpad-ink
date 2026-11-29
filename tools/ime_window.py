@@ -368,6 +368,9 @@ class ImeWindow:
         self.tracker = StrokeTracker()
         self.recording_strokes = []
         self.recording_active = {}
+        self.ink_items = 0
+        self.halo_items = 0
+        self.trim_pending = False
         self.last_strokes = []
         self.recognition_token = 0
         self.candidate_texts = []
@@ -378,6 +381,7 @@ class ImeWindow:
         # pad is shown after the hold gate (or as soon as ink begins).
         self.prearmed = False
         self.show_due = False
+        self.prearm_focus_pending = False
         # Live recognition: every new point schedules a recognition, throttled
         # to LIVE_REFRESH. No pause detection; results refresh in place.
         self.live_pending = False
@@ -463,13 +467,15 @@ class ImeWindow:
                                 alt_releases=False)
         self.worker.start()
         # An Alt already held at startup is not a trigger; require a fresh press.
-        self.alt_held = bool(U.GetAsyncKeyState(0x12) & 0x8000)
+        self.alt_held = self.worker.alt_down()
         self.alt_blocked = self.alt_held
         root.after(16, self.tick)
 
     # ---------- window ----------
     def show(self, x, y):
         self.hide_token += 1
+        if self.target and U.IsWindow(self.target):
+            U.SetForegroundWindow(self.target)
         self.pos = (int(x), int(y))
         self.root.geometry(f'{self.width}x{self.height}+{int(x)}+{int(y)}')
         self.root.deiconify()
@@ -480,8 +486,13 @@ class ImeWindow:
         self.root.after(10, self.refocus_target)
 
     def refocus_target(self):
-        if (self.visible and self.target and U.IsWindow(self.target)
-                and U.GetForegroundWindow() != self.target):
+        if not self.visible or not self.target or not U.IsWindow(self.target):
+            return
+        if self.continuous:
+            U.PostMessageW(self.target, 0x001F, 0, 0)  # WM_CANCELMODE
+            if self.focus_element is not None:
+                auto_mode.set_focus(self.focus_element)
+        if U.GetForegroundWindow() != self.target:
             U.SetForegroundWindow(self.target)
 
     def hide(self):
@@ -535,7 +546,7 @@ class ImeWindow:
         if not self.ready or self.safe_preview:
             return
         now = time.monotonic() if now is None else now
-        down = bool(U.GetAsyncKeyState(0x12) & 0x8000)
+        down = self.worker.alt_down()
         gesture = self.taps.update(down, now)
         exit_press = self.exit_press.update(down, now)
         if self.continuous:
@@ -677,7 +688,7 @@ class ImeWindow:
                             margin=int(4 * self.ui))
         return foreground, x, y
 
-    def prearm(self):
+    def prearm(self, defer_focus=False):
         """Begin capturing on Alt down so the first stroke is never lost.
 
         Only the foreground handle is needed here; the caret lookup and the
@@ -691,7 +702,10 @@ class ImeWindow:
             return False
         self.target = target
         self.worker.target = target
-        self.remember_focus()
+        self.worker.prearm_aborting = False
+        self.prearm_focus_pending = defer_focus
+        if not defer_focus:
+            self.remember_focus()
         self.recognition_token += 1
         self.clear_ink()
         self.clear_candidates()
@@ -708,13 +722,14 @@ class ImeWindow:
     def abort_prearm(self):
         """A tap ended before the hold gate: drop the hidden capture quietly."""
         self.prearmed = False
+        self.prearm_focus_pending = False
         self.show_due = False
         self.expect = 'cancel'
         self.state = 'idle'
         self.recognition_token += 1
         self.live_pending = self.live_ready = False
-        self.worker.request('release')
-        self.drop_focus_element()
+        self.worker.prearm_aborting = True
+        self.worker.request(('release', '预捕获取消'))
         self.target = None
         self.worker.target = None
 
@@ -734,9 +749,15 @@ class ImeWindow:
         self.exit_press.reset()
         self.target = found[0]
         self.worker.target = self.target
+        self.worker.cancel_alt_replay()
+        U.PostMessageW(self.target, 0x001F, 0, 0)  # WM_CANCELMODE
+        if self.focus_element is not None:
+            auto_mode.set_focus(self.focus_element)
         self.remember_focus()
+        self.prearm_focus_pending = False
         self.show(found[1], found[2])
         U.SetForegroundWindow(self.target)
+        self.root.after(60, self.refocus_target)
         self.recognition_token += 1
         self.clear_ink()
         self.clear_candidates()
@@ -764,6 +785,7 @@ class ImeWindow:
     def exit_continuous(self, message='已退出连写'):
         if not self.continuous:
             return
+        self.worker.consume_alt()
         self.continuous = False
         self.alt_held = False  # the release that follows an exit is not a stop
         self.taps.reset()
@@ -806,6 +828,7 @@ class ImeWindow:
         self.target = found[0]
         self.worker.target = self.target
         self.remember_focus()
+        self.prearm_focus_pending = False
         self.show(found[1], found[2])
         self.clear_ink()
         self.clear_candidates()
@@ -883,6 +906,7 @@ class ImeWindow:
         self.target = foreground
         self.worker.target = foreground
         self.remember_focus()
+        self.prearm_focus_pending = False
         if not keep:
             self.recognition_token += 1  # ignore a late result from the last capture
             self.clear_ink()
@@ -916,6 +940,8 @@ class ImeWindow:
     def clear_ink(self):
         self.canvas.delete('halo')
         self.canvas.delete('ink')
+        self.ink_items = self.halo_items = 0
+        self.trim_pending = False
         self.tracker = StrokeTracker()
         self.recording_strokes = []
         self.recording_active.clear()
@@ -941,6 +967,7 @@ class ImeWindow:
                 self.canvas.create_oval(px - self.ink_w / 2, py - self.ink_w / 2,
                                         px + self.ink_w / 2, py + self.ink_w / 2,
                                         fill=BASE_INK, outline='', tags='ink')
+                self.ink_items += 1
             else:
                 x0, y0 = self.map(*previous)
                 self.canvas.create_line(x0, y0, px, py, fill=HALO,
@@ -949,8 +976,10 @@ class ImeWindow:
                 self.canvas.create_line(x0, y0, px, py, fill=BASE_INK,
                                         width=self.ink_w, capstyle='round',
                                         tags='ink')
-        if len(self.canvas.find_withtag('ink')) > 9000:
-            self.trim_ink()
+                self.halo_items += 1
+                self.ink_items += 1
+        if self.ink_items > 9000 or self.halo_items > 9000:
+            self.trim_pending = True
 
     def trim_ink(self):
         """Bound display items only; halo and ink are trimmed in matched sets.
@@ -963,6 +992,22 @@ class ImeWindow:
             if len(items) > 4000:
                 for item in items[:-4000]:
                     self.canvas.delete(item)
+        self.ink_items = len(self.canvas.find_withtag('ink'))
+        self.halo_items = len(self.canvas.find_withtag('halo'))
+        self.trim_pending = False
+
+    def trim_ink_step(self, budget=300):
+        if not self.trim_pending:
+            return
+        for tag, attribute in (('ink', 'ink_items'), ('halo', 'halo_items')):
+            items = self.canvas.find_withtag(tag)
+            excess = len(items) - 4000
+            if excess > 0:
+                remove = min(budget, excess)
+                for item in items[:remove]:
+                    self.canvas.delete(item)
+                setattr(self, attribute, len(items) - remove)
+        self.trim_pending = self.ink_items > 4000 or self.halo_items > 4000
 
     def draw_strokes(self, strokes):
         for stroke in strokes:
@@ -976,7 +1021,11 @@ class ImeWindow:
                     self.canvas.create_line(previous[0], previous[1], point[0], point[1],
                                             fill=BASE_INK, width=self.ink_w,
                                             capstyle='round', tags='ink')
+                    self.halo_items += 1
+                    self.ink_items += 1
                 previous = point
+        if self.ink_items > 9000 or self.halo_items > 9000:
+            self.trim_pending = True
 
     def track_strokes(self, frame, segments):
         for cid, previous, point in segments:
@@ -1222,11 +1271,14 @@ class ImeWindow:
             self.expect = 'recognize'
             self.worker.continuous = self.continuous
             self.worker.free_hold = self.continuous
-            if not self.continuous and not (U.GetAsyncKeyState(0x12) & 0x8000):
-                # A very short Alt tap can end before the hooks finished.
+            if not self.continuous and not self.worker.alt_down():
+                # The tap may become a double tap; let poll_alt either abort
+                # this hidden capture or hand it to continuous mode.
                 self.expect = 'cancel'
-                self.worker.request('release')
         elif kind == 'frame':
+            if self.prearm_focus_pending:
+                self.remember_focus()
+                self.prearm_focus_pending = False
             if self.session and not self.session.closed:
                 self.session.write(data)
                 if self.state == 'capturing':
@@ -1241,6 +1293,8 @@ class ImeWindow:
                             # for the rest of the hold gate.
                             self.show_due = True
         elif kind == 'stopped':
+            if data == '预捕获取消' and (self.continuous or self.prearmed):
+                return
             expect = self.expect
             stroke_points = self.finished_strokes()
             self.last_strokes = stroke_points
@@ -1265,12 +1319,15 @@ class ImeWindow:
                 self.exit_press.reset()
             self.expect = None
             self.prearmed = False
+            self.prearm_focus_pending = False
             self.show_due = False
             self.live_pending = False
             if not self.visible:
                 self.state = 'idle'
                 self.target = None
                 self.worker.target = None
+                if data != '预捕获取消':
+                    self.drop_focus_element()
                 return
             if keep:
                 self.state = 'choosing'
@@ -1330,6 +1387,7 @@ class ImeWindow:
             if self.prearmed:
                 # The hidden pre-arm could not capture; do not show a dead pad.
                 self.prearmed = False
+                self.prearm_focus_pending = False
                 self.show_due = False
                 self.state = 'idle'
                 self.target = None
@@ -1352,6 +1410,7 @@ class ImeWindow:
                     break
                 self.event(kind, data)
             self.poll_alt()
+            self.trim_ink_step()
             if self.show_due:
                 self.show_due = False
                 if (self.prearmed and not self.visible

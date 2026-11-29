@@ -123,6 +123,7 @@ class Host:
 
     def open_view(self, kind, trigger_enabled):
         """Close the old view and build ``kind``; None on failure."""
+        old_worker = getattr(self.view, 'worker', None)
         self.close_view()
         if kind not in self.views:
             return None
@@ -137,6 +138,9 @@ class Host:
             except BaseException:
                 pass
             return None
+        worker = getattr(view, 'worker', None)
+        if worker is not None and worker.inherit_deferred_alt(old_worker):
+            view.alt_held = True
         self.view = view
         self.view_kind = kind
         return view
@@ -153,7 +157,9 @@ class Host:
     def auto_press(self, now=None):
         """Detect one eligible Alt hold and hand it to the matching view."""
         now = time.monotonic() if now is None else now
-        down = bool(U.GetAsyncKeyState(0x12) & 0x8000)
+        worker = getattr(self.view, 'worker', None)
+        down = worker.alt_down() if worker is not None else bool(
+            U.GetAsyncKeyState(0x12) & 0x8000)
         blocked = any(U.GetAsyncKeyState(key) & 0x8000
                       for key in AutoSelector.BLOCK_KEYS)
         gesture = self.taps.update(down, now)
@@ -170,10 +176,6 @@ class Host:
                 log('alt down (mode=%s blocked=%s)' % (self.mode, blocked))
             elif up_edge:
                 log('alt up')
-        if down_edge:
-            self.down_kind = self.down_fg = None
-            if not blocked:
-                self.preview_press()
         view = self.view
         if view is not None and getattr(view, 'continuous', False):
             # 连写 owns the pad; only a double Alt (handled here because auto
@@ -188,13 +190,29 @@ class Host:
                     self.taps.reset()
                     self.exit_press.reset()
             return False
-        if (gesture == 'double' and not blocked
-                and getattr(view, 'state', 'idle') in FREE_STATES):
+        if exit_press == 'double' and not blocked:
             entered = self.auto_continuous()
             if entered:
                 self.taps.reset()
                 self.exit_press.reset()
             return entered
+        view = self.view
+        view_state = getattr(view, 'state', 'idle')
+        hidden_prearm = (view_state in ('starting', 'capturing')
+                         and getattr(view, 'prearmed', False)
+                         and not getattr(view, 'visible', False))
+        if (gesture == 'double' and not blocked
+                and (view_state in FREE_STATES or hidden_prearm)):
+            entered = self.auto_continuous()
+            if entered:
+                self.taps.reset()
+                self.exit_press.reset()
+            return entered
+        if down_edge:
+            self.down_kind = self.down_fg = None
+            if not blocked:
+                self.preview_press()
+                self.prearm_typing()
         if not self.selector.poll(now, down, blocked):
             return False
         if log is not None:
@@ -257,10 +275,28 @@ class Host:
         except BaseException:
             traceback.print_exc()
 
+    def prearm_typing(self):
+        """Capture typing ink on Alt down; a plain tap still goes to Word."""
+        if self.safe_preview or self.down_kind != 'typing':
+            return
+        view = self.view
+        if view is None or self.view_kind != 'typing':
+            view = self.open_view('typing', trigger_enabled=False)
+        prearm = getattr(view, 'prearm', None)
+        if prearm is not None:
+            try:
+                prearm()
+            except BaseException:
+                traceback.print_exc()
+
     def auto_continuous(self):
         """Host-side double tap: enter 连写 in the view for this foreground."""
         log = self.log
-        kind = foreground_kind()
+        foreground = U.GetForegroundWindow()
+        if self.down_fg == foreground and self.down_kind is not None:
+            kind = self.down_kind
+        else:
+            kind = foreground_kind()
         if kind in (None, 'draw'):
             if log is not None:
                 log('double alt: no continuous view for %s' % kind)

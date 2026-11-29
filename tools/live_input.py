@@ -15,6 +15,8 @@ import time
 import uuid
 
 import app_paths
+import auto_mode
+from gesture import DOUBLE_WINDOW
 import pad_info
 import ptp_layout
 import ptp_probe as P
@@ -31,6 +33,20 @@ HOTKEY_QUIT_FALLBACK = ((5, 'Ctrl+Shift+F8', 0x4006),
                         (6, 'Ctrl+Alt+Shift+F8', 0x4007))
 HOTKEY_QUIT_IDS = (2, 5, 6)
 
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+KEY_MESSAGES = (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP)
+ALT_KEYS = (0x12, 0xA4, 0xA5)
+LLKHF_INJECTED = 0x10
+KEYEVENTF_KEYUP = 0x0002
+ALT_REPLAY_DELAY = DOUBLE_WINDOW + 0.01
+ALT_TAP_SECONDS = 0.02
+ALT_MENU_PROCESSES = frozenset(
+    ('winword.exe', 'wps.exe', 'et.exe', 'wpp.exe'))
+ALT_MENU_CLASSES = frozenset(('opusapp', 'xlmain', 'pptframeclass'))
+
 
 def api(name, restype, *args):
     fn = getattr(U, name)
@@ -44,6 +60,8 @@ api('CallNextHookEx', C.c_ssize_t, W.HANDLE, C.c_int, W.WPARAM, W.LPARAM)
 api('RegisterHotKey', W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 api('UnregisterHotKey', W.BOOL, W.HWND, C.c_int)
 api('GetAsyncKeyState', W.SHORT, C.c_int)
+api('MapVirtualKeyW', W.UINT, W.UINT, W.UINT)
+api('keybd_event', None, W.BYTE, W.BYTE, W.DWORD, C.c_size_t)
 api('GetForegroundWindow', W.HWND)
 api('GetAncestor', W.HWND, W.HWND, W.UINT)
 api('SetForegroundWindow', W.BOOL, W.HWND)
@@ -126,6 +144,12 @@ class RAWHEADER(C.Structure):
 class MSLLHOOKSTRUCT(C.Structure):
     _fields_ = [('pt', W.POINT), ('mouseData', W.DWORD), ('flags', W.DWORD),
                 ('time', W.DWORD), ('dwExtraInfo', C.c_size_t)]
+
+
+class KBDLLHOOKSTRUCT(C.Structure):
+    _fields_ = [('vkCode', W.DWORD), ('scanCode', W.DWORD),
+                ('flags', W.DWORD), ('time', W.DWORD),
+                ('dwExtraInfo', C.c_size_t)]
 
 
 LLMHF_INJECTED = 0x00000001
@@ -250,6 +274,19 @@ class LiveInput(threading.Thread):
         self.alt_releases = alt_releases  # False while Alt is the write trigger
         self.alt_stops = alt_stops  # False when Alt only arms (PPT ink tap)
         self.alt_hold = alt_hold  # capture requires Alt to be physically down
+        # Office treats a bare Alt as ribbon navigation. Delay that Alt until
+        # we know whether this press becomes touchpad ink or a normal shortcut.
+        self.defer_alt = allow_capture and not start_hotkey and not alt_releases
+        self.alt_deferred = False
+        self.alt_consumed = False
+        self.alt_vk = 0x12
+        self._injecting_alt = False
+        self._alt_replaying = False
+        self.prearm_aborting = False
+        self._alt_menu_cache = {}
+        self.replay_commands = queue.Queue()
+        self.replay_thread = None
+        self._alt_replay_generation = 0
         # Continuous (连写) sessions stay armed without Alt. While suppressed,
         # the physical pad is swallowed; a view may briefly lift suppression
         # (PPT continuous move) so the pad moves the pointer again.
@@ -311,18 +348,37 @@ class LiveInput(threading.Thread):
         return 0, 'Ctrl+F8'
 
     def focused(self):
+        if self.prearm_aborting:
+            return True
         window = self.target or self.owner
-        return bool(window) and U.GetForegroundWindow() == window and not U.IsIconic(window)
+        if not window or U.IsIconic(window):
+            return False
+        foreground = U.GetForegroundWindow()
+        return foreground in (window, self.owner)
+
+    def alt_down(self):
+        return (not self._alt_replaying
+                and (self.alt_deferred
+                     or bool(U.GetAsyncKeyState(0x12) & 0x8000)))
+
+    def inherit_deferred_alt(self, other):
+        if other is None or not getattr(other, 'alt_deferred', False):
+            return False
+        self.alt_deferred = True
+        self.alt_consumed = False
+        self.alt_vk = getattr(other, 'alt_vk', 0x12)
+        return True
 
     def safety(self):
         alt = (self.alt_releases and not self.continuous
-               and bool(U.GetAsyncKeyState(0x12) & 0x8000))
+               and self.alt_down())
         reason = self.guard.reason(time.monotonic(), self.focused(), alt,
                                    bool(U.GetAsyncKeyState(0x1B) & 0x8000))
         if reason:
             self.release(reason)
 
     def release(self, reason='鼠标已释放'):
+        self.prearm_aborting = False
         was_active = self.guard.active
         self.guard.release()  # fail open BEFORE UI, I/O or unhook calls
         self.selecting = False
@@ -337,8 +393,9 @@ class LiveInput(threading.Thread):
         for name in ('mouse_hook', 'key_hook'):
             handle = getattr(self, name)
             if handle:
-                U.UnhookWindowsHookEx(handle)
-                setattr(self, name, None)
+                if name != 'key_hook' or not self.defer_alt:
+                    U.UnhookWindowsHookEx(handle)
+                    setattr(self, name, None)
         if was_active:
             self.emit('stopped', reason)
 
@@ -378,7 +435,7 @@ class LiveInput(threading.Thread):
         self.select_limit = 0
         self.select_deadline = 0.0
         # Keep swallowed keys so their key-up is still eaten after a choice.
-        if not self.guard.active and self.key_hook:
+        if not self.guard.active and self.key_hook and not self.defer_alt:
             U.UnhookWindowsHookEx(self.key_hook)
             self.key_hook = None
 
@@ -445,11 +502,133 @@ class LiveInput(threading.Thread):
         """True while the target IME owns the digits (拼音组词中)."""
         return ime_composing(self.target)
 
+    def _alt_menu_target(self):
+        try:
+            foreground = U.GetForegroundWindow()
+            if not foreground:
+                return False
+            class_name = auto_mode.window_class(foreground).casefold()
+            if class_name in ALT_MENU_CLASSES:
+                return True
+            now = time.monotonic()
+            cached = self._alt_menu_cache.get(foreground)
+            if cached and now - cached[0] < 5:
+                return cached[1]
+            name = auto_mode.process_name(foreground).casefold()
+            result = name in ALT_MENU_PROCESSES
+            self._alt_menu_cache[foreground] = (now, result)
+            return result
+        except BaseException:
+            return False
+
+    def _inject_alt(self, vk, down):
+        self._injecting_alt = True
+        try:
+            scan = U.MapVirtualKeyW(vk, 0)
+            U.keybd_event(vk, scan, 0 if down else KEYEVENTF_KEYUP, 0)
+        finally:
+            self._injecting_alt = False
+
+    def _schedule_alt_replay(self, vk):
+        self._alt_replay_generation += 1
+        self.replay_commands.put((vk, self._alt_replay_generation))
+
+    def cancel_alt_replay(self):
+        self._alt_replay_generation += 1
+        while True:
+            try:
+                self.replay_commands.get_nowait()
+            except queue.Empty:
+                return
+
+    def consume_alt(self):
+        self.alt_consumed = True
+
+    def _replay_loop(self):
+        while not self.stopping.is_set():
+            try:
+                vk, generation = self.replay_commands.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self.stopping.is_set():
+                break
+            time.sleep(ALT_REPLAY_DELAY)
+            if generation == self._alt_replay_generation:
+                self._replay_alt_tap(vk, generation)
+
+    def _replay_alt_tap(self, vk, generation=None):
+        if generation is not None and generation != self._alt_replay_generation:
+            return
+        if self.stopping.is_set():
+            return
+        self._alt_replaying = True
+        try:
+            self._inject_alt(vk, True)
+            time.sleep(ALT_TAP_SECONDS)
+            self._inject_alt(vk, False)
+        finally:
+            self._alt_replaying = False
+
+    def _consume_alt_for_ink(self, frame):
+        if (self.alt_deferred and any(
+                c.get('tip') and c.get('confidence')
+                for c in frame.get('contacts', ()))):
+            self.alt_consumed = True
+
+    def _defer_alt_key(self, vk, message):
+        is_alt = vk in ALT_KEYS
+        is_down = message in (WM_KEYDOWN, WM_SYSKEYDOWN)
+        is_up = message in (WM_KEYUP, WM_SYSKEYUP)
+        if is_alt and is_down:
+            if self.alt_deferred:
+                return True
+            self.cancel_alt_replay()
+            if not self._alt_menu_target():
+                return False
+            self.alt_deferred = True
+            self.alt_consumed = False
+            self.alt_vk = vk
+            return True
+        if is_alt and is_up:
+            if not self.alt_deferred:
+                return False
+            consumed = self.alt_consumed
+            alt_vk = self.alt_vk
+            self.alt_deferred = False
+            self.alt_consumed = False
+            if (self.guard.active and self.alt_stops and not self.continuous
+                    and consumed):
+                self.release('Alt：松开并识别')
+            if not consumed and not self.continuous:
+                self._schedule_alt_replay(alt_vk)
+            return True
+        if is_down and self.alt_deferred:
+            if vk == 0x1B:
+                self.cancel_alt_replay()
+                self.alt_deferred = False
+                self.alt_consumed = False
+                return False
+            self.cancel_alt_replay()
+            self._inject_alt(self.alt_vk, True)
+            self.alt_deferred = False
+            self.alt_consumed = False
+        return False
+
     def _keyboard(self, code, message, data):
         try:
-            if code >= 0 and message in (0x100, 0x101, 0x104, 0x105):
-                vk = C.cast(data, C.POINTER(W.DWORD)).contents.value
-                modified = self._modified() if message == 0x100 else False
+            if code >= 0 and message in KEY_MESSAGES:
+                if self.defer_alt:
+                    info = C.cast(data, C.POINTER(KBDLLHOOKSTRUCT)).contents
+                    vk, flags = info.vkCode, info.flags
+                else:
+                    vk = C.cast(data, C.POINTER(W.DWORD)).contents.value
+                    flags = 0
+                if (self._injecting_alt or self._alt_replaying
+                        or flags & LLKHF_INJECTED):
+                    return U.CallNextHookEx(None, code, message, data)
+                if self.defer_alt and self._defer_alt_key(vk, message):
+                    return 1
+                modified = self._modified() if message == WM_KEYDOWN else False
                 if message == 0x101 and vk in self.swallowed:
                     self.swallowed.discard(vk)
                     return 1  # never leak the second half of a chosen digit
@@ -488,14 +667,14 @@ class LiveInput(threading.Thread):
                     # so the IME gets every future key untouched.
                     self._select_off()
                     self.emit('typing', None)
-                if message in (0x100, 0x104):
-                    if self.alt_releases and vk in (0x12, 0xA4, 0xA5):
+                if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if self.alt_releases and vk in ALT_KEYS:
                         self.release('Alt：鼠标已释放')
                     elif vk == 0x1B:
                         self.release('Esc：取消并释放')
                     elif vk in (0x5B, 0x5C):
                         self.release('Windows 键：鼠标已释放')
-                elif message in (0x101, 0x105) and vk in (0x12, 0xA4, 0xA5):
+                elif message in (WM_KEYUP, WM_SYSKEYUP) and vk in ALT_KEYS:
                     # A continuous session stays armed across Alt; the view
                     # polls the tap and decides what it means.
                     if (self.alt_stops and self.guard.active
@@ -503,7 +682,6 @@ class LiveInput(threading.Thread):
                         self.release('Alt：松开并识别')
         except BaseException:
             self.release('释放键处理异常：已释放')
-        # Never swallow Alt, Esc, Windows keys or ordinary typing.
         return U.CallNextHookEx(None, code, message, data)
 
     def begin(self):
@@ -514,8 +692,7 @@ class LiveInput(threading.Thread):
             return
         phrase = f'按 {self.hotkey_label}' if self.start_hotkey else '按住 Alt'
         if self.guard.active:
-            self.release(f'{self.hotkey_label}：已停止并释放')
-            return
+            return  # a queued duplicate start must not stop the live capture
         if self.target:
             if not U.IsWindow(self.target) or U.IsIconic(self.target):
                 self.emit('notice', '目标输入窗口已关闭或最小化')
@@ -526,8 +703,7 @@ class LiveInput(threading.Thread):
         elif not self.focused():
             self.emit('notice', f'请先选中轨迹窗口，再{phrase}')
             return
-        if (self.alt_hold and not self.free_hold
-                and not (U.GetAsyncKeyState(0x12) & 0x8000)):
+        if self.alt_hold and not self.free_hold and not self.alt_down():
             # Alt was released between the trigger and this request; an
             # armed session without the key would never see its key-up.
             self.emit('notice', '请按住 Alt 再写')
@@ -601,6 +777,7 @@ class LiveInput(threading.Thread):
             frame = self.reader.read(data[off:off+size_hid])
             if frame is None:
                 continue  # other report IDs / a layout this pad does not use
+            self._consume_alt_for_ink(frame)
             frame['t'] = round(now - self.guard.started, 6)
             self.emit('frame', frame)
 
@@ -640,6 +817,16 @@ class LiveInput(threading.Thread):
             rid = R.RAWINPUTDEVICE(13, 5, R.RIDEV_INPUTSINK, self.hwnd)
             if not U.RegisterRawInputDevices(C.byref(rid), 1, C.sizeof(rid)):
                 raise C.WinError(C.get_last_error())
+            self.replay_thread = threading.Thread(
+                target=self._replay_loop,
+                name='Deferred Alt replay', daemon=True)
+            self.replay_thread.start()
+            if self.defer_alt:
+                self.key_hook = U.SetWindowsHookExW(
+                    13, self.key_callback, self.hinst, 0)
+                if not self.key_hook:
+                    self.defer_alt = False
+                    self.emit('notice', '无法安装 Word/WPS Alt 保护键盘钩子')
             if self.start_hotkey:
                 self.hotkey, self.hotkey_label = self.register_hotkey()
             else:
@@ -673,6 +860,9 @@ class LiveInput(threading.Thread):
                         self.begin()
                     elif command == 'release':
                         self.release()
+                    elif (isinstance(command, tuple) and command
+                          and command[0] == 'release'):
+                        self.release(command[1])
                     elif isinstance(command, tuple):
                         if command[0] == 'select_on':
                             self._select_on(command[1])
@@ -682,7 +872,14 @@ class LiveInput(threading.Thread):
         except BaseException as exc:
             self.emit('error', str(exc))
         finally:
+            self.stopping.set()
             self.release('窗口关闭：鼠标已释放')
+            if self.replay_thread:
+                self.replay_thread.join(timeout=1)
+                self.replay_thread = None
+            if self.key_hook:
+                U.UnhookWindowsHookEx(self.key_hook)
+                self.key_hook = None
             if self.hotkey:
                 U.UnregisterHotKey(self.hwnd, self.hotkey)
             if self.hotkey_quit:

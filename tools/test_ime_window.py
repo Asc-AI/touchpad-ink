@@ -83,6 +83,22 @@ class InkTrimTests(unittest.TestCase):
                 if item in self.items[tag]:
                     self.items[tag].remove(item)
 
+    def test_trim_step_spreads_deletion_across_ticks(self):
+        app = I.ImeWindow.__new__(I.ImeWindow)
+        app.canvas = self.FakeCanvas()
+        app.ink_items = 10000
+        app.halo_items = 12000
+        app.trim_pending = True
+        app.trim_ink_step(budget=300)
+        self.assertEqual(app.ink_items, 9700)
+        self.assertEqual(app.halo_items, 11700)
+        self.assertTrue(app.trim_pending)
+        for _ in range(100):
+            app.trim_ink_step(budget=300)
+        self.assertFalse(app.trim_pending)
+        self.assertLessEqual(app.ink_items, 4000)
+        self.assertLessEqual(app.halo_items, 4000)
+
     def test_halo_is_bounded_together_with_ink(self):
         # Only 'ink' used to be trimmed, so 'halo' grew without limit.
         app = I.ImeWindow.__new__(I.ImeWindow)
@@ -350,6 +366,15 @@ class FakeWorker:
         self.stopping = __import__('threading').Event()
         self.commands = []
 
+    def alt_down(self):
+        return bool(I.U.GetAsyncKeyState(0x12) & 0x8000)
+
+    def cancel_alt_replay(self):
+        pass
+
+    def consume_alt(self):
+        self.alt_consumed = True
+
     def start(self):
         pass
 
@@ -610,6 +635,19 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(started, [1])
         self.assertFalse(self.app.auto_pending)
 
+    def test_hook_owned_alt_starts_when_physical_state_is_clear(self):
+        self.app.state = 'idle'
+        self.app.auto_pending = True
+        self.app.trigger_enabled = False
+        self.app.worker.alt_down = lambda: True
+        started = []
+        self.app.start = lambda: started.append(1)
+        with patch.object(I.U, 'GetAsyncKeyState', return_value=0):
+            self.app.poll_alt(10.0)
+            self.app.poll_alt(10.1)
+        self.assertEqual(started, [1])
+        self.assertFalse(self.app.auto_pending)
+
     def test_auto_pending_is_dropped_when_alt_ends_early(self):
         self.app.state = 'idle'
         self.app.trigger_enabled = False
@@ -725,6 +763,37 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.app.worker.target, 200)
         self.assertEqual(self.app.worker.commands, ['select_off', 'start'])
 
+    def test_auto_prearm_defers_focus_lookup_until_ink(self):
+        self.app.visible = False
+        self.app.state = 'idle'
+        self.app.target = None
+        with patch.object(I, 'U') as u, \
+             patch.object(I.auto_mode, 'process_id', return_value=42), \
+             patch.object(I.auto_mode, 'focused_editable',
+                          return_value=None) as focused:
+            u.GetForegroundWindow.return_value = 200
+            u.IsIconic.return_value = False
+            self.assertTrue(self.app.prearm(defer_focus=True))
+            focused.assert_not_called()
+            self.app.event('frame', {'t': 0.0, 'contacts': []})
+        focused.assert_called_once_with(42)
+        self.assertFalse(self.app.prearm_focus_pending)
+
+    def test_started_after_alt_up_waits_for_tap_or_double_decision(self):
+        self.app.visible = False
+        self.app.state = 'starting'
+        self.app.prearmed = True
+        self.app.worker.alt_down = lambda: False
+        self.app.worker.commands.clear()
+        self.app.event('started', {'path': 'fake-device'})
+        self.assertEqual(self.app.state, 'capturing')
+        self.assertEqual(self.app.expect, 'cancel')
+        self.assertNotIn('release', self.app.worker.commands)
+        self.app.alt_held = True
+        with patch.object(I.U, 'GetAsyncKeyState', return_value=0):
+            self.app.poll_alt(10.1)
+        self.assertIn(('release', '预捕获取消'), self.app.worker.commands)
+
     def test_a_tap_before_the_gate_drops_the_hidden_capture(self):
         self.app.visible = False
         self.app.state = 'idle'
@@ -736,9 +805,19 @@ class FlowTests(unittest.TestCase):
         self.assertFalse(self.app.visible)
         self.assertEqual(self.app.state, 'idle')
         self.assertIsNone(self.app.target)
-        self.assertIn('release', self.app.worker.commands)
+        self.assertIn(('release', '预捕获取消'), self.app.worker.commands)
         # Still counts as the first tap of a double Alt (连写).
         self.assertNotEqual(self.app.taps.last_tap, 0.0)
+
+    def test_tap_abort_keeps_the_saved_field_for_a_following_double(self):
+        element = object()
+        self.app.focus_element = element
+        self.app.visible = False
+        self.app.state = 'idle'
+        self._prearm()
+        with patch.object(I.U, 'GetAsyncKeyState', return_value=0):
+            self.app.poll_alt(10.1)
+        self.assertIs(self.app.focus_element, element)
 
     def test_the_gate_shows_the_prearmed_capture_without_restarting_it(self):
         self.app.visible = False
@@ -1017,6 +1096,61 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.app.worker.commands[-2:], ['select_off', 'start'])
         self.assertFalse(self.app.taps.down)
 
+    def test_stale_prearm_abort_does_not_clear_new_prearm(self):
+        self.app.prearmed = True
+        self.app.state = 'starting'
+        self.app.visible = False
+        self.app.target = 100
+        self.app.worker.target = 100
+        self.app.event('stopped', '预捕获取消')
+        self.assertTrue(self.app.prearmed)
+        self.assertEqual(self.app.state, 'starting')
+        self.assertEqual(self.app.target, 100)
+        self.assertEqual(self.app.worker.target, 100)
+
+    def test_stale_prearm_abort_does_not_leave_continuous(self):
+        self.app.continuous = True
+        self.app.state = 'capturing'
+        self.app.expect = 'recognize'
+        self.app.event('stopped', '预捕获取消')
+        self.assertTrue(self.app.continuous)
+        self.assertEqual(self.app.state, 'capturing')
+        self.assertEqual(self.app.expect, 'recognize')
+
+    def test_enter_continuous_cancels_office_menu_mode(self):
+        self.app.state = 'idle'
+        self.app.locate_overlay = lambda: (100, 30, 40)
+        with patch.object(self.app.worker, 'cancel_alt_replay') as cancel, \
+             patch.object(I.U, 'PostMessageW') as post:
+            self.assertTrue(self.app.enter_continuous())
+        cancel.assert_called_once_with()
+        post.assert_called_once_with(100, 0x001F, 0, 0)
+
+    def test_enter_continuous_keeps_the_document_element_saved_before_the_tap(self):
+        element = object()
+        self.app.focus_element = element
+        self.app.state = 'idle'
+        self.app.locate_overlay = lambda: (100, 30, 40)
+        with patch.object(I.auto_mode, 'focused_editable', return_value=None), \
+             patch.object(I.auto_mode, 'set_focus', return_value=True) as focus:
+            self.assertTrue(self.app.enter_continuous())
+        focus.assert_called_once_with(element)
+        self.assertIs(self.app.focus_element, element)
+
+    def test_continuous_refocus_cancels_menu_and_restores_field(self):
+        element = object()
+        self.app.continuous = True
+        self.app.visible = True
+        self.app.target = 100
+        self.app.focus_element = element
+        with patch.object(I.U, 'IsWindow', return_value=True), \
+             patch.object(I.U, 'GetForegroundWindow', return_value=100), \
+             patch.object(I.U, 'PostMessageW') as post, \
+             patch.object(I.auto_mode, 'set_focus', return_value=True) as focus:
+            self.app.refocus_target()
+        post.assert_called_once_with(100, 0x001F, 0, 0)
+        focus.assert_called_once_with(element)
+
     def test_single_alt_tap_clears_the_round_in_continuous(self):
         self.app.continuous = True
         self.app.state = 'capturing'
@@ -1136,6 +1270,7 @@ class FlowTests(unittest.TestCase):
         self.app.worker.commands.clear()
         self._double_alt(20.0)
         self.assertFalse(self.app.continuous)
+        self.assertTrue(self.app.worker.alt_consumed)
         self.assertEqual(self.app.expect, 'cancel')
         # The first tap clears the round (digits off), the second exits.
         self.assertEqual(self.app.worker.commands[-1:], ['release'])

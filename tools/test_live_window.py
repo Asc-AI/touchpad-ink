@@ -8,7 +8,7 @@ import queue
 import tempfile
 import time
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 
 import live_input as L
 from live_window import MotionWindow, Session, BASE
@@ -354,16 +354,202 @@ class AltTriggerTests(unittest.TestCase):
         self.assertEqual(worker.events.get_nowait()[0], 'notice')
 
     def test_alt_release_ends_overlay_capture(self):
-        worker = L.LiveInput(queue.Queue(), 123, alt_releases=False)
+        worker = L.LiveInput(queue.Queue(), 123, start_hotkey=False,
+                             alt_releases=False)
         worker.guard.start(time.monotonic())
         worker.mouse_hook, worker.key_hook = 10, 11
-        vk = W.DWORD(0x12)
+        vk = L.KBDLLHOOKSTRUCT(vkCode=0x12)
         with patch.object(L, 'U') as u:
             u.CallNextHookEx.return_value = 0
             worker._keyboard(0, 0x105, C.addressof(vk))
         self.assertFalse(worker.guard.active)
         self.assertEqual(worker.events.get_nowait(), ('stopped', 'Alt：松开并识别'))
-        self.assertEqual(u.UnhookWindowsHookEx.call_count, 2)
+        self.assertEqual(worker.key_hook, 11)
+        self.assertEqual(u.UnhookWindowsHookEx.call_count, 1)
+
+
+class DeferredAltTests(unittest.TestCase):
+    def test_keybd_event_declares_all_four_parameters(self):
+        self.assertEqual(len(L.U.keybd_event.argtypes), 4)
+
+    def _worker(self, target=True):
+        worker = L.LiveInput(queue.Queue(), 123, start_hotkey=False,
+                             alt_releases=False)
+        worker._alt_menu_target = lambda: target
+        return worker
+
+    def _key(self, worker, message, vk, flags=0):
+        event = L.KBDLLHOOKSTRUCT(vkCode=vk, flags=flags)
+        with patch.object(L, 'U') as u:
+            u.CallNextHookEx.return_value = 777
+            u.MapVirtualKeyW.return_value = 0x38
+            result = worker._keyboard(0, message, C.addressof(event))
+        return result, u
+
+    def test_office_alt_down_is_deferred(self):
+        worker = self._worker()
+        result, u = self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        self.assertEqual(result, 1)
+        self.assertTrue(worker.alt_deferred)
+        u.CallNextHookEx.assert_not_called()
+
+    def test_alt_down_includes_the_hook_owned_state(self):
+        worker = self._worker()
+        worker.alt_deferred = True
+        with patch.object(L.U, 'GetAsyncKeyState', return_value=0):
+            self.assertTrue(worker.alt_down())
+        worker.alt_deferred = False
+        with patch.object(L.U, 'GetAsyncKeyState', return_value=0):
+            self.assertFalse(worker.alt_down())
+        worker._alt_replaying = True
+        with patch.object(L.U, 'GetAsyncKeyState', return_value=0x8000):
+            self.assertFalse(worker.alt_down())
+
+    def test_new_worker_inherits_a_deferred_alt(self):
+        old = self._worker()
+        old.alt_deferred = True
+        old.alt_vk = 0xA4
+        new = self._worker()
+        self.assertTrue(new.inherit_deferred_alt(old))
+        self.assertTrue(new.alt_deferred)
+        self.assertEqual(new.alt_vk, 0xA4)
+        self.assertFalse(new.inherit_deferred_alt(self._worker()))
+
+    def test_office_window_class_skips_the_slow_process_lookup(self):
+        worker = L.LiveInput(queue.Queue(), 123, start_hotkey=False,
+                             alt_releases=False)
+        with patch.object(L.auto_mode, 'window_class', return_value='OpusApp'), \
+             patch.object(L.auto_mode, 'process_name') as process, \
+             patch.object(L.U, 'GetForegroundWindow', return_value=1):
+            self.assertTrue(worker._alt_menu_target())
+        process.assert_not_called()
+
+    def test_word_and_wps_process_names_are_recognized(self):
+        worker = L.LiveInput(queue.Queue(), 123, start_hotkey=False,
+                             alt_releases=False)
+        with patch.object(L.auto_mode, 'process_name',
+                          return_value='WINWORD.EXE'), \
+                patch.object(L.U, 'GetForegroundWindow', return_value=1):
+            self.assertTrue(worker._alt_menu_target())
+        with patch.object(L.auto_mode, 'process_name',
+                          return_value='wps.exe'), \
+                patch.object(L.U, 'GetForegroundWindow', return_value=1):
+            self.assertTrue(worker._alt_menu_target())
+
+    def test_other_apps_keep_alt(self):
+        worker = self._worker(target=False)
+        result, u = self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        self.assertEqual(result, 777)
+        self.assertFalse(worker.alt_deferred)
+        u.CallNextHookEx.assert_called_once()
+
+    def test_plain_alt_tap_is_replayed_after_the_hook_returns(self):
+        worker = self._worker()
+        self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        event = L.KBDLLHOOKSTRUCT(vkCode=0x12)
+        result, u = self._key(worker, L.WM_SYSKEYUP, 0x12)
+        self.assertEqual(result, 1)
+        self.assertEqual(worker.replay_commands.get_nowait(),
+                         (0x12, worker._alt_replay_generation))
+        u.keybd_event.assert_not_called()
+        with patch.object(L, 'U') as replay_u, \
+             patch.object(L.time, 'sleep'):
+            replay_u.MapVirtualKeyW.return_value = 0x38
+            worker._replay_alt_tap(0x12)
+        self.assertEqual(replay_u.keybd_event.call_args_list, [
+            call(0x12, 0x38, 0, 0),
+            call(0x12, 0x38, L.KEYEVENTF_KEYUP, 0),
+        ])
+
+    def test_plain_alt_tap_leaves_prearm_for_the_view_and_replays(self):
+        worker = self._worker()
+        self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        worker.guard.start(time.monotonic())
+        worker.mouse_hook = 10
+        event = L.KBDLLHOOKSTRUCT(vkCode=0x12)
+        result, u = self._key(worker, L.WM_SYSKEYUP, 0x12)
+        self.assertEqual(result, 1)
+        self.assertTrue(worker.guard.active)
+        self.assertEqual(worker.replay_commands.get_nowait(),
+                         (0x12, worker._alt_replay_generation))
+        u.keybd_event.assert_not_called()
+        u.UnhookWindowsHookEx.assert_not_called()
+        with patch.object(L, 'U'):
+            worker.release('view aborted the tap')
+        self.assertFalse(worker.guard.active)
+
+    def test_consumed_alt_is_not_replayed(self):
+        worker = self._worker()
+        self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        worker.consume_alt()
+        result, u = self._key(worker, L.WM_SYSKEYUP, 0x12)
+        self.assertEqual(result, 1)
+        self.assertTrue(worker.replay_commands.empty())
+        u.keybd_event.assert_not_called()
+
+    def test_touchpad_ink_consumes_alt(self):
+        worker = self._worker()
+        self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        worker._consume_alt_for_ink(frame(0))
+        self.assertTrue(worker.alt_consumed)
+        worker.guard.start(time.monotonic())
+        event = L.KBDLLHOOKSTRUCT(vkCode=0x12)
+        with patch.object(L, 'U') as u:
+            u.CallNextHookEx.return_value = 777
+            result = worker._keyboard(0, L.WM_SYSKEYUP, C.addressof(event))
+        self.assertEqual(result, 1)
+        u.keybd_event.assert_not_called()
+        self.assertFalse(worker.guard.active)
+        self.assertEqual(worker.events.get_nowait(),
+                         ('stopped', 'Alt：松开并识别'))
+
+    def test_single_alt_waits_long_enough_to_distinguish_a_double(self):
+        self.assertGreaterEqual(L.ALT_REPLAY_DELAY, L.DOUBLE_WINDOW)
+
+    def test_second_alt_down_cancels_the_pending_single_replay(self):
+        worker = self._worker()
+        self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        self._key(worker, L.WM_SYSKEYUP, 0x12)
+        self.assertFalse(worker.replay_commands.empty())
+        self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        self.assertTrue(worker.replay_commands.empty())
+        self.assertTrue(worker.alt_deferred)
+
+    def test_cancel_alt_replay_discards_pending_taps(self):
+        worker = self._worker()
+        worker._schedule_alt_replay(0x12)
+        worker._schedule_alt_replay(0xA4)
+        worker.cancel_alt_replay()
+        self.assertTrue(worker.replay_commands.empty())
+
+    def test_alt_tab_replays_alt_before_tab(self):
+        worker = self._worker()
+        self._key(worker, L.WM_SYSKEYDOWN, 0x12)
+        event = L.KBDLLHOOKSTRUCT(vkCode=0x09)
+        with patch.object(L, 'U') as u:
+            u.CallNextHookEx.return_value = 777
+            u.MapVirtualKeyW.return_value = 0x38
+            result = worker._keyboard(0, L.WM_KEYDOWN, C.addressof(event))
+        self.assertEqual(result, 777)
+        u.keybd_event.assert_called_once_with(0x12, 0x38, 0, 0)
+        self.assertFalse(worker.alt_deferred)
+
+    def test_injected_alt_is_not_deferred_again(self):
+        worker = self._worker()
+        result, u = self._key(worker, L.WM_SYSKEYDOWN, 0x12,
+                              L.LLKHF_INJECTED)
+        self.assertEqual(result, 777)
+        self.assertFalse(worker.alt_deferred)
+        u.CallNextHookEx.assert_called_once()
+
+    def test_release_keeps_the_permanent_alt_hook(self):
+        worker = self._worker()
+        worker.key_hook = 99
+        worker.guard.start(time.monotonic())
+        with patch.object(L, 'U') as u:
+            worker.release('done')
+        self.assertEqual(worker.key_hook, 99)
+        u.UnhookWindowsHookEx.assert_not_called()
 
 
 class ContinuousTests(unittest.TestCase):
@@ -375,7 +561,7 @@ class ContinuousTests(unittest.TestCase):
         worker.continuous = True
         worker.guard.start(time.monotonic())
         worker.mouse_hook, worker.key_hook = 10, 11
-        vk = W.DWORD(0x12)
+        vk = L.KBDLLHOOKSTRUCT(vkCode=0x12)
         with patch.object(L, 'U') as u:
             u.CallNextHookEx.return_value = 0
             worker._keyboard(0, 0x101, C.addressof(vk))  # Alt up
@@ -516,6 +702,30 @@ class GuardTests(unittest.TestCase):
             worker._keyboard(0, 0x104, C.addressof(vk))
             self.assertEqual(u.UnhookWindowsHookEx.call_count, 2)
             self.assertFalse(worker.guard.active)
+
+    def test_focus_guard_allows_owner_and_prearm_abort(self):
+        worker = L.LiveInput(queue.Queue(), 456)
+        worker.target = 123
+        with patch.object(L.U, 'GetForegroundWindow', return_value=456), \
+             patch.object(L.U, 'IsIconic', return_value=False):
+            self.assertTrue(worker.focused())
+        worker.prearm_aborting = True
+        with patch.object(L.U, 'GetForegroundWindow', return_value=999), \
+             patch.object(L.U, 'IsIconic', return_value=False):
+            self.assertTrue(worker.focused())
+        worker.prearm_aborting = False
+        with patch.object(L.U, 'GetForegroundWindow', return_value=999), \
+             patch.object(L.U, 'IsIconic', return_value=False):
+            self.assertFalse(worker.focused())
+
+    def test_duplicate_start_keeps_the_active_capture(self):
+        worker = L.LiveInput(queue.Queue(), 123)
+        worker.guard.start(time.monotonic())
+        with patch.object(L, 'U') as u:
+            worker.begin()
+        self.assertTrue(worker.guard.active)
+        u.SetWindowsHookExW.assert_not_called()
+        self.assertTrue(worker.events.empty())
 
     def test_partial_hook_failure_rolls_back(self):
         worker = L.LiveInput(queue.Queue(), 123)

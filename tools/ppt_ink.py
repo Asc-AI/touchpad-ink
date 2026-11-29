@@ -314,7 +314,7 @@ class PptInk:
                                 alt_releases=False, alt_stops=True,
                                 alt_hold=True)
         self.worker.start()
-        self.alt_held = bool(U.GetAsyncKeyState(0x12) & 0x8000)
+        self.alt_held = self.worker.alt_down()
         self.alt_blocked = self.alt_held
         root.after(8, self.tick)
 
@@ -664,7 +664,7 @@ class PptInk:
         if not self.ready or self.safe_preview:
             return
         now = time.monotonic() if now is None else now
-        down = bool(U.GetAsyncKeyState(0x12) & 0x8000)
+        down = self.worker.alt_down()
         gesture = self.taps.update(down, now)
         exit_press = self.exit_press.update(down, now)
         if self.continuous:
@@ -1197,7 +1197,7 @@ class PptInk:
                     U.PostMessageW(self.target, 0x001F, 0, 0)  # WM_CANCELMODE
                 except BaseException:
                     pass
-            if not self.continuous and not (U.GetAsyncKeyState(0x12) & 0x8000):
+            if not self.continuous and not self.worker.alt_down():
                 self.worker.request('release')
                 return
             if self.continuous:

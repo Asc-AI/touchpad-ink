@@ -44,6 +44,7 @@ Touchpad Ink 是一个常驻托盘的小工具。它读取 Windows Precision Tou
 - **浏览器焦点恢复**：提交前通过 UI Automation 把焦点还给输入框；恢复失败时复制到剪贴板并提示手动粘贴。
 - **任意 PTP 设备**：按 HID usage page/usage 发现触控板，用 `HidP_GetValueCaps` 解析描述符，不写死 VID/PID 或报告长度。
 - **PPT 区域映射**：以指针为中心建立约三分之一页的局部书写区，掌根不抢笔、不误缩放；每笔从笔尖接着写。
+- **Office/WPS Alt 防冲突**：在 Word/WPS 中先拦截并判定 Alt，触控板落笔后按手写处理；无落笔时等待双击判定窗口，第二次 Alt 进入连写，超时才补发普通 Alt 点击。打字模式在 Alt 按下时即预捕获，首字不用等按住门限，Alt+Tab、Alt+F4 等组合键仍正常可用。
 
 ## 环境要求
 

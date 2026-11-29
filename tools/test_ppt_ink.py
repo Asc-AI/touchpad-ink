@@ -145,6 +145,9 @@ class FakeWorker:
         self.stopping = threading.Event()
         self.commands = []
 
+    def alt_down(self):
+        return bool(P.U.GetAsyncKeyState(0x12) & 0x8000)
+
     def start(self):
         pass
 
