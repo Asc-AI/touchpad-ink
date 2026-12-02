@@ -124,10 +124,10 @@ cpp/build/Release/TouchpadInk.exe --ink-check    # 实际调用 Windows Ink，�
 
 ## 旧版 Python 实现
 
-v4.0.0 起主程序为原生 C++。Python 实现（v1.0.0–v3.0.0）完整保留在 git 历史中，可检出参考：
+v4.0.0 起主程序为原生 C++。Python 实现在独立分支 [`python`](https://github.com/Asc-AI/touchpad-ink/tree/python)（= v3.0.0）中，随时可切回：
 
 ```bash
-git checkout v3.0.0
+git checkout python
 python -m pip install -r requirements.txt
 python tools/tray_app.py
 ```
