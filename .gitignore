@@ -19,6 +19,8 @@ README.dev.md
 .idea/
 .vscode/
 *.swp
+cpp/build_check/
+cpp/probe4/
 
 # OS
 Thumbs.db
